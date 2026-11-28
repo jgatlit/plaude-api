@@ -90,7 +90,7 @@ else
   fi
   rm -f "$recent_err"
   # (mawk-safe: no alternation-with-anchor inside the regex — xt12's mawk panics on it)
-  mapfile -t ids < <(awk '/^[[:space:]]/ { t=$1; h=t; sub(/^of_/, "", h); if (h ~ /^[0-9a-f]+$/ && length(h) == 32) print t }' <<<"$recent_out")
+  mapfile -t ids < <(awk '/^[[:space:]]/ { t=$1; h=t; sub(/^o?f_/, "", h); if (h ~ /^[0-9a-f]+$/ && length(h) == 32) print t }' <<<"$recent_out")
   # Fail LOUD, not empty: the listing's own count (header) and the number of lines
   # carrying a 32-hex id are both independent of the parser. If either says there
   # are recordings and the parser extracted none, the CLI output shape changed
@@ -102,7 +102,8 @@ else
     exit 3
   fi
   if [[ -n "$header_n" && "$header_n" -ne ${#ids[@]} ]]; then
-    log "⚠ plaud recent reports $header_n recording(s) but the parser extracted ${#ids[@]} — check the CLI output shape"
+    log "✗ plaud recent reports $header_n recording(s) but the parser extracted ${#ids[@]} — CLI output shape changed? Some recordings are being dropped."
+    escalate "plaud-parser-mismatch" "Plaud sync: the recordings listing shows $header_n recording(s) but the parser extracted only ${#ids[@]}. The missing ones are silently not being pulled; the plaud CLI id/output format has probably changed again (pull-to-vault.sh id parser)."
   fi
 fi
 
@@ -119,13 +120,18 @@ for raw_id in "${ids[@]}"; do
   # Ledger rows, filenames (*--<8hex>.md) and the L4 ext_id all key on the BARE hex
   # id — the 184 ledger rows predate the `of_` prefix — while the CLI's file /
   # transcript / summary commands now reject a bare id and need `of_<hex>`.
-  fid="${raw_id#of_}"
-  if [[ "$raw_id" == of_* ]]; then cli_id="$raw_id"; else cli_id="${PLAUD_ID_PREFIX-of_}$fid"; fi
+  # Newer recordings (seen from 2026-11-19) list as `f_<hex>` instead of `of_<hex>`; the
+  # CLI accepts the prefixed form as listed, so pass it through unchanged. Their hex ids
+  # share a common leading run (f_01a20eb9...), so the 8-char filename tag uses the TAIL
+  # for f_ ids — the head would collide and the filename gate would skip all but one.
+  fid="${raw_id#of_}"; fid="${fid#f_}"
+  if [[ "$raw_id" == of_* || "$raw_id" == f_* ]]; then cli_id="$raw_id"; else cli_id="${PLAUD_ID_PREFIX-of_}$fid"; fi
+  if [[ "$raw_id" == f_* ]]; then short_id="${fid: -8}"; else short_id="${fid:0:8}"; fi
   # Skip if already pulled. Two gates, OR'd:
   #   1. Ledger (authoritative) — survives downstream moves/renames/deletes.
   #   2. Inbox filename scan (legacy fallback) — catches files still awaiting routing.
   if grep -qxF "$fid" "$LEDGER" 2>/dev/null \
-     || find "$VAULT_DIR" -type f -name "*--${fid:0:8}.md" -print -quit 2>/dev/null | grep -q .; then
+     || find "$VAULT_DIR" -type f -name "*--${short_id}.md" -print -quit 2>/dev/null | grep -q .; then
     skipped=$((skipped+1))
     continue
   fi
@@ -161,7 +167,7 @@ for raw_id in "${ids[@]}"; do
       --detail '{"reason":"metadata fetch failed"}'
     verdict=$(retry_state note "$fid" meta-fail)
     if [[ "$verdict" == ESCALATE* ]]; then
-      escalate "plaud-gone-${fid:0:8}" "Recording ${fid:0:8} looks gone from Plaud: its metadata fetch has failed on 3 separate runs over 24h+ (${verdict#ESCALATE }). I have stopped retrying it every 30 minutes and will probe it weekly instead. If you deleted it in Plaud, nothing to do."
+      escalate "plaud-gone-${short_id}" "Recording ${short_id} looks gone from Plaud: its metadata fetch has failed on 3 separate runs over 24h+ (${verdict#ESCALATE }). I have stopped retrying it every 30 minutes and will probe it weekly instead. If you deleted it in Plaud, nothing to do."
     fi
     failed=$((failed+1)); continue
   fi
@@ -178,7 +184,6 @@ for raw_id in "${ids[@]}"; do
   avail_summary=$(grep -E "^  summary:" <<<"$meta" | sed -E 's/^  summary:[[:space:]]+//')
 
   date_prefix=$(echo "${start:-$created}" | cut -dT -f1)
-  short_id="${fid:0:8}"
   slug=$(echo "$name" | tr '[:upper:]' '[:lower:]' \
         | sed -E 's/[^a-z0-9]+/-/g; s/^-+|-+$//g' | cut -c1-60)
   base="$RAW_DIR/${date_prefix}--${slug}--${short_id}"
@@ -200,7 +205,7 @@ for raw_id in "${ids[@]}"; do
                   "$avail_transcript" "$avail_audio" "$avail_transcript" "$avail_summary")"
     verdict=$(retry_state note "$fid" pending)
     if [[ "$verdict" == ESCALATE* ]]; then
-      escalate "plaud-stalled-${fid:0:8}" "Recording ${fid:0:8} (recorded ${start:-?}, ${dur:-?}) has waited 14+ days for a transcript and Plaud still reports transcript: $avail_transcript (${verdict#ESCALATE }). Backing off to a weekly probe. The audio is still in Plaud if you want to re-run transcription there."
+      escalate "plaud-stalled-${short_id}" "Recording ${short_id} (recorded ${start:-?}, ${dur:-?}) has waited 14+ days for a transcript and Plaud still reports transcript: $avail_transcript (${verdict#ESCALATE }). Backing off to a weekly probe. The audio is still in Plaud if you want to re-run transcription there."
     fi
     skipped=$((skipped+1)); continue
   fi
@@ -215,7 +220,7 @@ for raw_id in "${ids[@]}"; do
   # An un-transcribed recording returns exit 0 with an EMPTY transcript. Left
   # unchecked, the loop below writes a content-free stub at "$base.md" — and the
   # skip gate at the top of this loop then matches that stub by filename
-  # (*--${fid:0:8}.md) on every future run, so the recording can never be pulled
+  # (*--${short_id}.md) on every future run, so the recording can never be pulled
   # again once transcription finishes. Recovery required moving the stub out of
   # VAULT_DIR by hand (observed 2026-08-06: 3275cfe9, a 1h01m call, recovered
   # manually the next morning). Treat empty as failure so it retries, per this
@@ -231,7 +236,7 @@ for raw_id in "${ids[@]}"; do
       --title "$name" --detail "$(printf '{"reason":"transcript empty — upstream transcription pending","transcript_bytes":%s}' "$tx_bytes")"
     verdict=$(retry_state note "$fid" pending)
     if [[ "$verdict" == ESCALATE* ]]; then
-      escalate "plaud-stalled-${fid:0:8}" "Recording ${fid:0:8} (recorded ${start:-?}, ${dur:-?}) has waited 14+ days and still returns an empty transcript (${verdict#ESCALATE }). Backing off to a weekly probe."
+      escalate "plaud-stalled-${short_id}" "Recording ${short_id} (recorded ${start:-?}, ${dur:-?}) has waited 14+ days and still returns an empty transcript (${verdict#ESCALATE }). Backing off to a weekly probe."
     fi
     skipped=$((skipped+1)); continue
   fi
@@ -289,7 +294,7 @@ for raw_id in "${ids[@]}"; do
   # operator told a recording stalled is owed the end of the story too.
   verdict=$(retry_state note "$fid" pulled)
   if [[ "$verdict" == RECOVERED* ]]; then
-    escalate "plaud-recovered-${fid:0:8}" "Recording ${fid:0:8} finally came through (${verdict#RECOVERED }) — the stall I flagged earlier has resolved itself and the note is in the vault inbox."
+    escalate "plaud-recovered-${short_id}" "Recording ${short_id} finally came through (${verdict#RECOVERED }) — the stall I flagged earlier has resolved itself and the note is in the vault inbox."
   fi
   # Structured event: assets auto-discovered from "$base"* (whatever the
   # Generate template produced — not assumed to be transcript + summary only).
